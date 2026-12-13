@@ -2734,14 +2734,10 @@ function AddAppPopup({
 		// (uninstallers, help/readme entries) out of the scan itself.
 		if (!s) {
 			const runningIds = new Set(runningSuggestions.map((a) => itemKey(a)));
-			const rest = apps
-				.filter(
-					(a) =>
-						a.path !== "start" &&
-						!pinned.some((p) => isSameApp(p, a)) &&
-						!runningIds.has(itemKey(a))
-				)
-				.slice(0, 60);
+			const rest = apps.filter(
+				(a) =>
+					a.path !== "start" && !pinned.some((p) => isSameApp(p, a)) && !runningIds.has(itemKey(a))
+			);
 			const out: { title: string | null; items: AppInfo[] }[] = [];
 			if (runningSuggestions.length > 0)
 				out.push({ title: t("dock.addApp.running"), items: runningSuggestions });
@@ -2761,7 +2757,7 @@ function AddAppPopup({
 		const byName = (x: AppInfo, y: AppInfo) => x.name.localeCompare(y.name);
 		starts.sort(byName);
 		contains.sort(byName);
-		return [{ title: null, items: [...starts, ...contains].slice(0, 50) }];
+		return [{ title: null, items: [...starts, ...contains] }];
 	}, [apps, debouncedSearch, pinned, runningSuggestions]);
 
 	// Flat selectable list; section headers are not selectable.
