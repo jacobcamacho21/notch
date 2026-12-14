@@ -316,10 +316,8 @@ fn main() {
                     sync_overlays(&handle_for_events);
                 }
                 tauri::WindowEvent::ScaleFactorChanged { .. } => {
-                    // Re-evaluate against the configured notch mode instead of
-                    // registering unconditionally: on wake / display re-init a
-                    // scale change in smart/peek mode must not reserve the top
-                    // strip (issue #109).
+                    // Reposition fixed mode without registering an AppBar;
+                    // remove any stale reservation in all modes.
                     let h = handle_for_events.clone();
                     tauri::async_runtime::spawn(async move {
                         tokio::time::sleep(std::time::Duration::from_millis(500)).await;

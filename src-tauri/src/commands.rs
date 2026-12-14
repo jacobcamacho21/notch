@@ -399,8 +399,8 @@ pub async fn toggle_dock(app: AppHandle, enable: bool) {
 
 #[tauri::command]
 pub async fn sync_appbar(app: AppHandle) {
-    // Reconcile the notch AppBar against the configured mode so a stale
-    // registration cannot survive DPI/power events (issue #109).
+    // Reconcile the notch position and remove any stale reservation after
+    // DPI/power events.
     crate::services::reconcile_main_appbar(&app);
     if let Some(dock_win) = app.get_webview_window("dock") {
         // Skip dock re-registration if dock is disabled in settings.
@@ -543,14 +543,28 @@ pub async fn change_dock_mode(app: AppHandle, mode: String) {
 #[tauri::command]
 pub async fn change_notch_mode(app: AppHandle, mode: String) {
     if let Some(main_win) = app.get_webview_window("main") {
-        if mode == "fixed" {
-            crate::services::apply_main_appbar_mode(&app, true);
-        } else {
+        if mode != "fixed" {
             let _ = main_win.show();
-            // Locked helper so a concurrent display/power event cannot
-            // interleave between the mode decision and the AppBar call.
-            crate::services::apply_main_appbar_mode(&app, false);
+        }
 
+        // Keep the full-width webview so its centered content and transient
+        // panels retain their existing layout.
+        if let Ok(Some(monitor)) = main_win.primary_monitor() {
+            let m_pos = monitor.position();
+            let m_size = monitor.size();
+            let scale = monitor.scale_factor();
+            let bloom_scale = crate::utils::get_bloom_scale(&app);
+            let target_height = (420.0 * bloom_scale * scale) as u32;
+            let _ = main_win.set_position(tauri::PhysicalPosition::new(m_pos.x, m_pos.y));
+            let _ = main_win.set_size(tauri::PhysicalSize::new(m_size.width, target_height));
+        }
+
+        // Fixed mode skips AppBar reservation and places the full-width window
+        // at the monitor's top edge with HWND_TOPMOST; other modes only remove
+        // any stale reservation.
+        let is_fixed = mode == "fixed";
+        crate::services::apply_main_appbar_mode(&app, is_fixed);
+        if !is_fixed {
             let main_clone = main_win.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
@@ -560,16 +574,6 @@ pub async fn change_notch_mode(app: AppHandle, mode: String) {
                     }
                 }
             });
-        }
-        // Reposition window to span the full primary monitor so CSS justify-content:center works
-        if let Ok(Some(monitor)) = main_win.primary_monitor() {
-            let m_pos = monitor.position();
-            let m_size = monitor.size();
-            let scale = monitor.scale_factor();
-            let bloom_scale = crate::utils::get_bloom_scale(&app);
-            let target_height = (420.0 * bloom_scale * scale) as u32;
-            let _ = main_win.set_position(tauri::PhysicalPosition::new(m_pos.x, m_pos.y));
-            let _ = main_win.set_size(tauri::PhysicalSize::new(m_size.width, target_height));
         }
 
         let current = CURRENT_NOTCH_OVERLAP.load(Ordering::Relaxed);

@@ -440,6 +440,9 @@ unsafe extern "system" fn focus_event_proc(
     if hwnd.0.is_null() {
         return;
     }
+    if SHUTTING_DOWN.load(Ordering::Relaxed) {
+        return;
+    }
     // Foreground moved — e.g. Snipping Tool opened/closed or got minimised.
     CAPTURE_RECHECK.store(true, Ordering::Relaxed);
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -448,6 +451,15 @@ unsafe extern "system" fn focus_event_proc(
 
     if !IsWindow(Some(hwnd)).as_bool() {
         return;
+    }
+    if let Some(app_handle) = WINDOW_CHANGE_APP_HANDLE.get() {
+        if notch_mode_is_fixed(get_setting_str(app_handle, "bloom-notch-mode").as_deref()) {
+            if let Some(main_win) = app_handle.get_webview_window("main") {
+                if let Ok(main_hwnd) = main_win.hwnd() {
+                    re_assert_topmost(main_hwnd);
+                }
+            }
+        }
     }
     let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
     if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
@@ -1670,7 +1682,17 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                 );
                 CURRENT_NOTCH_OVERLAP
                     .store(if should_notch_overlap { 1 } else { 0 }, Ordering::Relaxed);
-                CURRENT_FOREGROUND_FULLSCREEN.store(current_is_fs, Ordering::Relaxed);
+                let was_fullscreen =
+                    CURRENT_FOREGROUND_FULLSCREEN.swap(current_is_fs, Ordering::Relaxed);
+                let notch_mode = get_setting_str(&handle_visibility, "bloom-notch-mode");
+                let fixed_notch = notch_mode_is_fixed(notch_mode.as_deref());
+                if fixed_notch && was_fullscreen != current_is_fs {
+                    if let Some(main_win) = handle_visibility.get_webview_window("main") {
+                        if let Ok(hwnd) = main_win.hwnd() {
+                            re_assert_topmost(hwnd);
+                        }
+                    }
+                }
 
                 if Some(effective_dock_overlap) != last_dock_overlap
                     || last_emit.elapsed() >= Duration::from_secs(3)
@@ -1698,11 +1720,14 @@ pub fn setup_system_worker(app_handle: AppHandle) -> Sender<SystemCommand> {
                     last_dock_maximized = Some(should_maximized);
                 }
 
-                // Update full-screen visibility (hides TopBar/Corners)
-                if current_is_fs && last_visible {
+                // Fixed mode is always visible, including over fullscreen apps.
+                // Other modes still step aside when a fullscreen app is active.
+                let hide_for_fullscreen =
+                    notch_should_hide_for_fullscreen(notch_mode.as_deref(), current_is_fs);
+                if hide_for_fullscreen && last_visible {
                     let _ = tx_clone.send(SystemCommand::ToggleVisibility(false));
                     last_visible = false;
-                } else if !current_is_fs && !last_visible {
+                } else if !hide_for_fullscreen && !last_visible {
                     let _ = tx_clone.send(SystemCommand::ToggleVisibility(true));
                     last_visible = true;
                 }
@@ -2556,7 +2581,9 @@ fn update_main_interaction(
     now: i64,
     fg_fs: bool,
 ) {
-    if fg_fs {
+    let fixed_mode =
+        notch_mode_is_fixed(get_setting_str(app_handle, "bloom-notch-mode").as_deref());
+    if fg_fs && !fixed_mode {
         // Fullscreen foreground app or capture overlay: Bloom steps aside and
         // any pending top-edge dwell is dropped.
         MH_TOP_EDGE_ENTER_MS.store(0, Ordering::Relaxed);
@@ -2597,9 +2624,7 @@ fn update_main_interaction(
     // dwell-gated, and fixed mode (always visible) skips it entirely. This is
     // about showing the notch — the hit-testing continuity below is separate
     // and must stay immediate.
-    let edge_armed = if notch_mode_reserves_work_area(
-        get_setting_str(app_handle, "bloom-notch-mode").as_deref(),
-    ) {
+    let edge_armed = if fixed_mode {
         MH_TOP_EDGE_ENTER_MS.store(0, Ordering::Relaxed);
         MH_TOP_EDGE_ARMED.store(false, Ordering::Relaxed);
         false
@@ -2629,12 +2654,12 @@ fn update_main_interaction(
     if let Some((win_pos, _)) = main_rect_val {
         if let Ok(region) = NOTCH_RECT.try_lock() {
             if let Some(r) = *region {
-                let pad_x = (20.0 * scale) as i32;
-                let pad_y_bottom = (5.0 * scale) as i32;
+                let pad_x = if fixed_mode { 0 } else { (20.0 * scale) as i32 };
+                let pad_y_bottom = if fixed_mode { 0 } else { (5.0 * scale) as i32 };
                 // Hysteresis keeps the notch interactive a little past its
                 // bounds once grabbed, so removing the edge-forced
                 // interactivity doesn't reintroduce boundary flicker.
-                let hyst = if MH_LAST_MAIN_IGNORE.load(Ordering::Relaxed) == 0 {
+                let hyst = if !fixed_mode && MH_LAST_MAIN_IGNORE.load(Ordering::Relaxed) == 0 {
                     (10.0 * scale) as i32
                 } else {
                     0
@@ -2657,7 +2682,8 @@ fn update_main_interaction(
                 // the notch being on screen (or a live hover) so a hidden
                 // notch still can't swallow pass-by clicks.
                 let edge_pad = (60.0 * scale) as i32;
-                let in_top_span = in_top_edge_band(cursor, monitor_scale)
+                let in_top_span = !fixed_mode
+                    && in_top_edge_band(cursor, monitor_scale)
                     && cursor.x >= rx - edge_pad
                     && cursor.x <= rx + rw + edge_pad;
 
@@ -3626,99 +3652,41 @@ pub fn sync_overlays(app: &AppHandle) {
     }
 }
 
-pub fn register_appbar(window: tauri::WebviewWindow) {
+fn position_fixed_notch(window: tauri::WebviewWindow, hwnd: HWND) {
     if let Ok(Some(monitor)) = window.app_handle().primary_monitor() {
-        let m_size = monitor.size();
-        let m_pos = monitor.position();
-        let hwnd = window.hwnd().unwrap();
+        let monitor_size = monitor.size();
+        let monitor_pos = monitor.position();
         let scale = monitor.scale_factor();
         let bloom_scale = crate::utils::get_bloom_scale(window.app_handle());
-        let ph = ((420.0 * bloom_scale) * scale) as i32;
-        let pr = ((40.0 * bloom_scale) * scale) as i32; // Scale the reserved top screen space
+        let height = ((420.0 * bloom_scale) * scale) as i32;
+        let monitor_width = monitor_size.width as i32;
+        let window_width = monitor_width;
+        let x = centered_window_x(monitor_pos.x, monitor_width, window_width);
 
         unsafe {
-            use windows::Win32::Foundation::RECT;
-            use windows::Win32::UI::Shell::{
-                SHAppBarMessage, ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_SETPOS, APPBARDATA,
-            };
             use windows::Win32::UI::WindowsAndMessaging::{
-                GetWindowRect, SetWindowPos, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER,
+                SetWindowPos, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE,
                 WS_EX_NOACTIVATE as WS_EX_NA, WS_EX_TOOLWINDOW,
             };
-
-            // Set styles first
             crate::utils::update_window_ex_style(hwnd, |ex| ex | WS_EX_TOOLWINDOW.0 | WS_EX_NA.0);
-
-            let mut abd = APPBARDATA {
-                cbSize: std::mem::size_of::<APPBARDATA>() as u32,
-                hWnd: hwnd,
-                uCallbackMessage: 0x8041, // WM_APP + 0x41, reserved for the notch AppBar
-                ..Default::default()
-            };
-
-            if !MAIN_APPBAR_REGISTERED.load(Ordering::Relaxed) {
-                let _ = SHAppBarMessage(ABM_REMOVE, &mut abd);
-                let registered = SHAppBarMessage(ABM_NEW, &mut abd);
-                crate::diagnostics::record(
-                    "main_appbar",
-                    &format!("registration_result={registered}"),
-                );
-                if registered == 0 {
-                    eprintln!("Bloom: notch AppBar registration failed");
-                    return;
-                }
-                MAIN_APPBAR_REGISTERED.store(true, Ordering::Relaxed);
+            let positioned = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                monitor_pos.y,
+                window_width,
+                height,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            )
+            .is_ok();
+            if !positioned {
+                crate::diagnostics::record("main_notch_position", "set_window_pos_failed");
             }
-
-            abd.uEdge = ABE_TOP;
-            abd.rc = RECT {
-                left: m_pos.x,
-                top: m_pos.y,
-                right: m_pos.x + m_size.width as i32,
-                bottom: m_pos.y + pr,
-            };
-
-            SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-            SHAppBarMessage(ABM_SETPOS, &mut abd);
-
-            // Use the shell-approved rect for the final position, but keep our ph height for the window
-            let final_width = abd.rc.right - abd.rc.left;
-
-            let mut current_rect = RECT::default();
-            let mut already_positioned = false;
-            if GetWindowRect(hwnd, &mut current_rect).is_ok() {
-                let current_width = current_rect.right - current_rect.left;
-                let current_height = current_rect.bottom - current_rect.top;
-                if current_rect.left == abd.rc.left
-                    && current_rect.top == abd.rc.top
-                    && current_width == final_width
-                    && current_height == ph
-                {
-                    already_positioned = true;
-                }
-            }
-
-            if !already_positioned {
-                let _ = SetWindowPos(
-                    hwnd,
-                    None,
-                    abd.rc.left,
-                    abd.rc.top,
-                    final_width,
-                    ph,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
-            }
-
-            // Re-assert topmost after repositioning — use re_assert_topmost instead of
-            // set_always_on_top(true) to include SWP_NOACTIVATE and re-stamp WS_EX_NOACTIVATE.
-            // This prevents WM_ACTIVATE from reaching WebView2, which caused bloom windows
-            // to blank/hide when other windows were minimized or closed.
-            re_assert_topmost(hwnd);
-
-            if !window.is_visible().unwrap_or(false) {
-                let _ = window.show();
-            }
+        }
+        re_assert_topmost(hwnd);
+        MAIN_APPBAR_REGISTERED.store(false, Ordering::Relaxed);
+        if !window.is_visible().unwrap_or(false) {
+            let _ = window.show();
         }
     } else {
         let w = window.clone();
@@ -3726,8 +3694,7 @@ pub fn register_appbar(window: tauri::WebviewWindow) {
             for _ in 0..10 {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 if let Ok(Some(_monitor)) = w.app_handle().primary_monitor() {
-                    // Reconcile rather than register directly: the notch mode
-                    // may have changed while waiting for the monitor.
+                    // Reconcile in case the mode changed while waiting.
                     reconcile_main_appbar(w.app_handle());
                     break;
                 }
@@ -3736,59 +3703,62 @@ pub fn register_appbar(window: tauri::WebviewWindow) {
     }
 }
 
-/// Serializes main AppBar register/unregister decisions. Mode switches and
-/// display/power events can otherwise interleave between reading the notch mode
-/// and applying it, leaving the reservation in the wrong state until the next
-/// reconcile.
+/// Serializes main-window mode changes. Display/power events can otherwise
+/// interleave between reading the notch mode and removing a stale reservation.
 static MAIN_APPBAR_LOCK: Mutex<()> = Mutex::new(());
 
 fn lock_main_appbar() -> std::sync::MutexGuard<'static, ()> {
     MAIN_APPBAR_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Apply a reservation decision to the main window. Callers must hold
-/// `MAIN_APPBAR_LOCK`.
-fn set_main_appbar_reservation(main_win: tauri::WebviewWindow, reserve: bool) {
-    if reserve {
-        register_appbar(main_win);
-    } else if let Ok(hwnd) = main_win.hwnd() {
-        // Ask the shell to remove the reservation unconditionally: the flag
-        // may look clean while the shell still holds the strip.
-        unregister_appbar_native(hwnd);
-        MAIN_APPBAR_REGISTERED.store(false, Ordering::Relaxed);
+/// Apply a notch mode to the main window. Callers must hold `MAIN_APPBAR_LOCK`.
+fn set_main_notch_mode(main_win: tauri::WebviewWindow, fixed: bool) {
+    let hwnd = match main_win.hwnd() {
+        Ok(hwnd) => hwnd,
+        Err(error) => {
+            crate::diagnostics::record("main_notch_mode", &format!("hwnd_error={error}"));
+            return;
+        }
+    };
+    // Fixed mode floats at the top edge; no notch mode reserves work area.
+    unregister_appbar_native(hwnd);
+    MAIN_APPBAR_REGISTERED.store(false, Ordering::Relaxed);
+    if fixed {
+        position_fixed_notch(main_win, hwnd);
+    } else {
         re_assert_topmost(hwnd);
     }
 }
 
-/// Whether the notch's 40px top strip should currently be reserved as an AppBar.
-/// Only fixed mode reserves screen space; smart and peek hide the notch freely.
-/// An unset mode defaults to fixed, matching SETTINGS.md and `re_register_appbars`.
-fn notch_mode_reserves_work_area(mode: Option<&str>) -> bool {
+/// An unset mode defaults to fixed, matching SETTINGS.md.
+fn notch_mode_is_fixed(mode: Option<&str>) -> bool {
     mode.map(|m| m == "fixed").unwrap_or(true)
 }
 
-/// Bring the main AppBar registration in line with the configured notch mode.
-///
-/// `MAIN_APPBAR_REGISTERED` can drift from the setting: a DPI/scale change used
-/// to register the window unconditionally, and subsequent power/display events
-/// kept re-registering it from the stale flag, leaving the work-area gap in
-/// smart/peek mode until restart (issue #109). Deciding from the mode makes
-/// every re-registration path self-healing.
+fn notch_should_hide_for_fullscreen(mode: Option<&str>, fullscreen: bool) -> bool {
+    fullscreen && !notch_mode_is_fixed(mode)
+}
+
+fn centered_window_x(monitor_left: i32, monitor_width: i32, window_width: i32) -> i32 {
+    monitor_left + (monitor_width - window_width) / 2
+}
+
+/// Keep the main window floating at the top in fixed mode and remove any stale
+/// AppBar registration in every mode.
 pub fn reconcile_main_appbar(app: &AppHandle) {
     let _guard = lock_main_appbar();
     let mode = get_setting_str(app, "bloom-notch-mode");
     if let Some(main_win) = app.get_webview_window("main") {
-        set_main_appbar_reservation(main_win, notch_mode_reserves_work_area(mode.as_deref()));
+        set_main_notch_mode(main_win, notch_mode_is_fixed(mode.as_deref()));
     }
 }
 
-/// Apply an explicit mode to the main AppBar. `change_notch_mode` knows the
-/// target mode even when the settings cache has not caught up yet, so it cannot
-/// rely on a reconcile read.
-pub fn apply_main_appbar_mode(app: &AppHandle, reserve: bool) {
+/// Apply an explicit mode to the main window. `change_notch_mode` knows the
+/// target mode even when the settings cache has not caught up yet.
+pub fn apply_main_appbar_mode(app: &AppHandle, fixed: bool) {
     let _guard = lock_main_appbar();
     if let Some(main_win) = app.get_webview_window("main") {
-        set_main_appbar_reservation(main_win, reserve);
+        set_main_notch_mode(main_win, fixed);
     }
 }
 
@@ -4672,9 +4642,10 @@ mod tests {
     }
 
     use super::{
-        is_helper_name, is_launchable_entry, is_primary_monitor, is_start_menu_process_path,
-        is_web_app_shortcut, notch_mode_reserves_work_area, pack_cursor, process_exe_name,
-        trim_thumbnail_cache, unpack_cursor, win_number_index,
+        centered_window_x, is_helper_name, is_launchable_entry, is_primary_monitor,
+        is_start_menu_process_path, is_web_app_shortcut, notch_mode_is_fixed,
+        notch_should_hide_for_fullscreen, pack_cursor, process_exe_name, trim_thumbnail_cache,
+        unpack_cursor, win_number_index,
     };
 
     #[test]
@@ -4752,14 +4723,29 @@ mod tests {
     }
 
     #[test]
-    fn only_fixed_notch_mode_reserves_the_work_area() {
-        assert!(notch_mode_reserves_work_area(Some("fixed")));
-        assert!(!notch_mode_reserves_work_area(Some("smart")));
-        assert!(!notch_mode_reserves_work_area(Some("peek")));
+    fn fixed_notch_mode_is_recognized_with_legacy_defaults() {
+        assert!(notch_mode_is_fixed(Some("fixed")));
+        assert!(!notch_mode_is_fixed(Some("smart")));
+        assert!(!notch_mode_is_fixed(Some("peek")));
         // Legacy alias for smart
-        assert!(!notch_mode_reserves_work_area(Some("auto-hide")));
+        assert!(!notch_mode_is_fixed(Some("auto-hide")));
         // Unset defaults to fixed, matching SETTINGS.md
-        assert!(notch_mode_reserves_work_area(None));
+        assert!(notch_mode_is_fixed(None));
+    }
+
+    #[test]
+    fn fullscreen_does_not_hide_fixed_notch() {
+        assert!(!notch_should_hide_for_fullscreen(Some("fixed"), true));
+        assert!(!notch_should_hide_for_fullscreen(None, true));
+        assert!(notch_should_hide_for_fullscreen(Some("smart"), true));
+        assert!(notch_should_hide_for_fullscreen(Some("peek"), true));
+        assert!(!notch_should_hide_for_fullscreen(Some("smart"), false));
+    }
+
+    #[test]
+    fn centers_notch_window_on_monitor_with_negative_origin() {
+        assert_eq!(centered_window_x(-1920, 2560, 1920), -1600);
+        assert_eq!(centered_window_x(0, 1920, 1920), 0);
     }
 
     #[test]
